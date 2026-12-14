@@ -1,4 +1,7 @@
+// IslandLyrics.kt
+
 package com.mochyy.mochymusic.playback
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -267,16 +270,18 @@ class IslandLyrics(
     }
 
     // xiaomi's super island template: omit cover art from bigIslandArea.imageTextInfoLeft so lyrics get maximum room across both sides
-    // of the camera cutout, tint text with the cover's dominant accent via highlightColor, and keep the rounded cover in chatInfo
+    // of the camera cutout, nudge short halves inward toward the center of each wing, and tint text with the cover's dominant accent
     private fun focusExtras(line: String, songText: String): Bundle {
         val pic = JSONObject().put("type", 1).put("pic", PicArt)
-        val (leftText, rightText) = splitIslandLine(line)
+        val (rawLeft, rawRight) = splitIslandLine(line)
+        val (leftText, rightText) = padIslandHalves(rawLeft, rawRight)
         val accentHex = artColor
 
         fun makeTextInfo(text: String): JSONObject = JSONObject()
             .put("title", text)
             .apply {
                 if (accentHex != null) {
+                    put("showHighlightColor", true)
                     put("useHighLight", true)
                 }
             }
@@ -431,6 +436,18 @@ private fun extractIslandAccentHex(src: Bitmap): String? {
     hsv[2] = hsv[2].coerceAtLeast(0.92f)
     val lifted = Color.HSVToColor(hsv)
     return String.format("#%06X", lifted and 0xFFFFFF)
+}
+
+// nudges short left/right halves inward using en-spaces (\u2002, not stripped by Android trim) so short words sit centered in their wing
+private fun padIslandHalves(left: String, right: String): Pair<String, String> {
+    if (left.isEmpty() || right.isEmpty()) return left to right
+    val targetWidth = 10
+    val enSpace = '\u2002'
+    val padLeft = ((targetWidth - displayWidth(left)) / 2).coerceIn(0, 4)
+    val padRight = ((targetWidth - displayWidth(right)) / 2).coerceIn(0, 4)
+    val paddedLeft = if (padLeft > 0) enSpace.toString().repeat(padLeft) + left else left
+    val paddedRight = if (padRight > 0) right + enSpace.toString().repeat(padRight) else right
+    return paddedLeft to paddedRight
 }
 
 // removes artificial spaces between CJK characters (common in word-timed Japanese/Chinese lyrics) so both sides split symmetrically
