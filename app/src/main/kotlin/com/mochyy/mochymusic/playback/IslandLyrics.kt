@@ -1,4 +1,4 @@
-// IslandLyrics.kt
+ // IslandLyrics.kt
 
 package com.mochyy.mochymusic.playback
 
@@ -8,6 +8,13 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.drawable.Icon
 import android.os.Bundle
 import androidx.annotation.RequiresApi
@@ -41,9 +48,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.text.BreakIterator
+import kotlin.math.abs
 
 // the line being sung as an android 16 live update, a status bar chip on most phones; on hyperos 3+ it's a super island focus notification
-// instead, with the song's cover next to the line
+// instead, with the song's cover and lyrics balanced across both sides of the camera cutout
 @RequiresApi(36)
 class IslandLyrics(
     private val context: Context,
@@ -164,7 +172,7 @@ class IslandLyrics(
         val lineEnd = LyricsUtils.lineEndMs(lyrics.lines, index)
         // a fast line can't fit a piece per HyperMinGapMs, and the island won't redraw quicker; rather than skipping pieces it gets fewer, wider ones
         val fits = ((lineEnd - entry.time) / HyperMinGapMs).toInt().coerceAtLeast(1)
-        // but never past what the island still shows whole; it shrinks the font for longer text, up to a point
+        // both sides of the island now carry text, so each piece can be slightly wider without cramping
         val width = maxOf(HyperPieceChars, (displayWidth(line) + fits - 1) / fits).coerceAtMost(HyperPieceMaxChars)
         val pieces = islandPieces(line, width)
         if (pieces.size == 1) return line
@@ -244,21 +252,38 @@ class IslandLyrics(
             .setContentIntent(openApp)
             .build()
 
+    // round the cover bitmap itself so hyperos's expanded chatInfo card renders smooth rounded corners instead of sharp 90-degree edges
     private suspend fun loadArt(song: MediaMetadata): Icon? {
         val url = song.thumbnailUrl ?: return null
         val request = ImageRequest.Builder(context).data(url.resize(ArtPx, ArtPx)).allowHardware(false).build()
-        return runCatching { context.imageLoader.execute(request).image?.toBitmap() }.getOrNull()?.let(Icon::createWithBitmap)
+        return runCatching {
+            val bitmap = context.imageLoader.execute(request).image?.toBitmap() ?: return@runCatching null
+            Icon.createWithBitmap(roundCoverBitmap(bitmap, ArtPx, ArtCornerFraction))
+        }.getOrNull()
     }
 
-    // xiaomi's super island template: the cover alone on the small island; on the big one the cover on the left (type 1, picture)
-    // and the sung line on the right (type 2, text), the layout the HyperNotification library's own example uses
+    // xiaomi's super island template: split the lyric line across both sides of the center camera cutout (left: cover + first half,
+    // right: second half) so the island stays visually balanced on phones like Xiaomi 15 Ultra
     private fun focusExtras(line: String, songText: String): Bundle {
         val pic = JSONObject().put("type", 1).put("pic", PicArt)
+        val (leftText, rightText) = splitIslandLine(line)
+
+        val leftArea = JSONObject()
+            .put("type", 1)
+            .put("picInfo", pic)
+        if (leftText.isNotEmpty()) {
+            leftArea.put("textInfo", JSONObject().put("title", leftText))
+        }
+
+        val rightArea = JSONObject()
+            .put("type", 2)
+            .put("textInfo", JSONObject().put("title", rightText))
+
         val island = JSONObject()
             .put("islandProperty", 1)
             .put("bigIslandArea", JSONObject()
-                .put("imageTextInfoLeft", JSONObject().put("type", 1).put("picInfo", pic))
-                .put("imageTextInfoRight", JSONObject().put("type", 2).put("textInfo", JSONObject().put("title", line))))
+                .put("imageTextInfoLeft", leftArea)
+                .put("imageTextInfoRight", rightArea))
             .put("smallIslandArea", JSONObject().put("picInfo", pic))
         val param = JSONObject()
             .put("protocol", 1)
@@ -312,9 +337,9 @@ class IslandLyrics(
         const val ChannelId = "island_lyrics"
         const val HyperChannelId = "island_lyrics_hyperos"
         const val HyperMinGapMs = 600L
-        // widths in latin letters, a cjk character counts two
-        const val HyperPieceChars = 16
-        const val HyperPieceMaxChars = 20
+        // widths in latin letters, a cjk character counts two; wider now that lyrics span both sides of the island
+        const val HyperPieceChars = 20
+        const val HyperPieceMaxChars = 26
         const val DefaultHyperLeadMs = 700
         const val HyperPieceTickMs = 200L
         const val NotificationId = 890
@@ -322,7 +347,75 @@ class IslandLyrics(
         const val PausedTickMs = 500L
         const val PicArt = "miui.focus.pic_art"
         const val ArtPx = 256
+        const val ArtCornerFraction = 0.22f
     }
+}
+
+// center-crop to a square and draw with anti-aliased rounded corners so expanded HyperIsland cards match HyperOS icon geometry
+private fun roundCoverBitmap(src: Bitmap, sizePx: Int, cornerFraction: Float): Bitmap {
+    val target = sizePx.coerceAtLeast(1)
+    val out = Bitmap.createBitmap(target, target, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(out)
+    val shader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+    val scale = maxOf(target.toFloat() / src.width.coerceAtLeast(1), target.toFloat() / src.height.coerceAtLeast(1))
+    val dx = (target - src.width * scale) * 0.5f
+    val dy = (target - src.height * scale) * 0.5f
+    shader.setLocalMatrix(Matrix().apply {
+        setScale(scale, scale)
+        postTranslate(dx, dy)
+    })
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        this.shader = shader
+    }
+    val radius = target * cornerFraction
+    canvas.drawRoundRect(RectF(0f, 0f, target.toFloat(), target.toFloat()), radius, radius, paint)
+    return out
+}
+
+// splits a lyric line into (left, right) for HyperOS bigIslandArea; targets ~42% on the left to account for the cover icon width
+internal fun splitIslandLine(line: String): Pair<String, String> {
+    val trimmed = line.trim()
+    if (trimmed.isEmpty()) return "" to ""
+    val total = displayWidth(trimmed)
+    // very short single-word lines stay clean on the right next to the cover
+    if (total <= 6 && !trimmed.contains(' ')) return "" to trimmed
+
+    val targetLeft = (total * 0.42f).coerceAtLeast(1f)
+
+    // 1. Prefer splitting cleanly on spaces between words
+    val spaceIndices = mutableListOf<Int>()
+    for (i in trimmed.indices) {
+        if (trimmed[i] == ' ') spaceIndices += i
+    }
+    if (spaceIndices.isNotEmpty()) {
+        val bestIdx = spaceIndices.minByOrNull { idx ->
+            abs(displayWidth(trimmed.substring(0, idx).trim()) - targetLeft)
+        }!!
+        val left = trimmed.substring(0, bestIdx).trim()
+        val right = trimmed.substring(bestIdx + 1).trim()
+        if (left.isNotEmpty() && right.isNotEmpty()) return left to right
+    }
+
+    // 2. Fallback for CJK / spaceless text: split at a valid line-break boundary
+    val runs = breakRuns(trimmed, BreakIterator.getLineInstance())
+    if (runs.size >= 2) {
+        var acc = 0
+        var bestSplit = 1
+        var bestDiff = Float.MAX_VALUE
+        for (i in 0 until runs.size - 1) {
+            acc += displayWidth(runs[i])
+            val diff = abs(acc - targetLeft)
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestSplit = i + 1
+            }
+        }
+        val left = runs.subList(0, bestSplit).joinToString("").trim()
+        val right = runs.subList(bestSplit, runs.size).joinToString("").trim()
+        if (left.isNotEmpty() && right.isNotEmpty()) return left to right
+    }
+
+    return "" to trimmed
 }
 
 // a line cut into island-wide pieces at most [max] wide, as even as the fewest pieces allow, so a line doesn't end on one stray word
