@@ -1,4 +1,4 @@
- // IslandLyrics.kt
+// IslandLyrics.kt
 
 package com.mochyy.mochymusic.playback
 
@@ -51,7 +51,7 @@ import java.text.BreakIterator
 import kotlin.math.abs
 
 // the line being sung as an android 16 live update, a status bar chip on most phones; on hyperos 3+ it's a super island focus notification
-// instead, with the song's cover and lyrics balanced across both sides of the camera cutout
+// with text-only lyrics balanced 50/50 across both sides of the camera cutout, while keeping the rounded cover art on tap-to-expand
 @RequiresApi(36)
 class IslandLyrics(
     private val context: Context,
@@ -172,7 +172,7 @@ class IslandLyrics(
         val lineEnd = LyricsUtils.lineEndMs(lyrics.lines, index)
         // a fast line can't fit a piece per HyperMinGapMs, and the island won't redraw quicker; rather than skipping pieces it gets fewer, wider ones
         val fits = ((lineEnd - entry.time) / HyperMinGapMs).toInt().coerceAtLeast(1)
-        // both sides of the island now carry text, so each piece can be slightly wider without cramping
+        // without cover art inside the lyrics pill, both sides of the island hold text with extra horizontal room
         val width = maxOf(HyperPieceChars, (displayWidth(line) + fits - 1) / fits).coerceAtMost(HyperPieceMaxChars)
         val pieces = islandPieces(line, width)
         if (pieces.size == 1) return line
@@ -262,17 +262,21 @@ class IslandLyrics(
         }.getOrNull()
     }
 
-    // xiaomi's super island template: split the lyric line across both sides of the center camera cutout (left: cover + first half,
-    // right: second half) so the island stays visually balanced on phones like Xiaomi 15 Ultra
+    // xiaomi's super island template: omit cover art from bigIslandArea.imageTextInfoLeft so lyrics get maximum room across both sides
+    // of the camera cutout, while keeping the rounded cover art in chatInfo (tap-to-expand) and smallIslandArea
     private fun focusExtras(line: String, songText: String): Bundle {
         val pic = JSONObject().put("type", 1).put("pic", PicArt)
         val (leftText, rightText) = splitIslandLine(line)
 
-        val leftArea = JSONObject()
-            .put("type", 1)
-            .put("picInfo", pic)
-        if (leftText.isNotEmpty()) {
-            leftArea.put("textInfo", JSONObject().put("title", leftText))
+        val leftArea = if (leftText.isNotEmpty()) {
+            JSONObject()
+                .put("type", 1)
+                .put("textInfo", JSONObject().put("title", leftText))
+        } else {
+            // single very short word: keep left area valid with cover icon fallback
+            JSONObject()
+                .put("type", 1)
+                .put("picInfo", pic)
         }
 
         val rightArea = JSONObject()
@@ -300,7 +304,7 @@ class IslandLyrics(
             .put("tickerPic", PicArt)
             .put("aodTitle", line)
             .put("aodPic", PicArt)
-            // the chat card puts the cover next to the line and the song under it
+            // the chat card keeps the rounded cover next to the line and the song under it when tapping the island
             .put("chatInfo", JSONObject().put("picProfile", PicArt).put("title", line).put("content", songText).put("appIconPkg", context.packageName))
             .put("param_island", island)
         val pics = Bundle().apply {
@@ -337,9 +341,9 @@ class IslandLyrics(
         const val ChannelId = "island_lyrics"
         const val HyperChannelId = "island_lyrics_hyperos"
         const val HyperMinGapMs = 600L
-        // widths in latin letters, a cjk character counts two; wider now that lyrics span both sides of the island
-        const val HyperPieceChars = 20
-        const val HyperPieceMaxChars = 26
+        // widths in latin letters, a cjk character counts two; wider now that both sides of the island are text-only
+        const val HyperPieceChars = 22
+        const val HyperPieceMaxChars = 28
         const val DefaultHyperLeadMs = 700
         const val HyperPieceTickMs = 200L
         const val NotificationId = 890
@@ -372,31 +376,38 @@ private fun roundCoverBitmap(src: Bitmap, sizePx: Int, cornerFraction: Float): B
     return out
 }
 
-// splits a lyric line into (left, right) for HyperOS bigIslandArea; targets ~42% on the left to account for the cover icon width
+// splits a lyric line into balanced (left, right) halves for HyperOS bigIslandArea, optimizing BOTH character width and word count
+// so 4-word lines split 2-2 instead of an lopsided 3-1 or 1-3
 internal fun splitIslandLine(line: String): Pair<String, String> {
     val trimmed = line.trim()
     if (trimmed.isEmpty()) return "" to ""
     val total = displayWidth(trimmed)
-    // very short single-word lines stay clean on the right next to the cover
+    // very short single-word lines stay clean on the right
     if (total <= 6 && !trimmed.contains(' ')) return "" to trimmed
 
-    val targetLeft = (total * 0.42f).coerceAtLeast(1f)
-
-    // 1. Prefer splitting cleanly on spaces between words
-    val spaceIndices = mutableListOf<Int>()
-    for (i in trimmed.indices) {
-        if (trimmed[i] == ' ') spaceIndices += i
+    // 1. Prefer splitting cleanly between words, balancing both visual width and word count
+    val words = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (words.size >= 2) {
+        var bestSplit = words.size / 2
+        var bestScore = Float.MAX_VALUE
+        for (k in 1 until words.size) {
+            val left = words.subList(0, k).joinToString(" ")
+            val right = words.subList(k, words.size).joinToString(" ")
+            val widthDiff = abs(displayWidth(left) - displayWidth(right)).toFloat()
+            val wordDiff = abs(k - (words.size - k)).toFloat()
+            val score = widthDiff + wordDiff * 2.5f
+            if (score < bestScore) {
+                bestScore = score
+                bestSplit = k
+            }
+        }
+        val left = words.subList(0, bestSplit).joinToString(" ")
+        val right = words.subList(bestSplit, words.size).joinToString(" ")
+        return left to right
     }
-    if (spaceIndices.isNotEmpty()) {
-        val bestIdx = spaceIndices.minByOrNull { idx ->
-            abs(displayWidth(trimmed.substring(0, idx).trim()) - targetLeft)
-        }!!
-        val left = trimmed.substring(0, bestIdx).trim()
-        val right = trimmed.substring(bestIdx + 1).trim()
-        if (left.isNotEmpty() && right.isNotEmpty()) return left to right
-    }
 
-    // 2. Fallback for CJK / spaceless text: split at a valid line-break boundary
+    // 2. Fallback for CJK / spaceless text: split at a valid line-break boundary near 50/50
+    val targetLeft = (total * 0.50f).coerceAtLeast(1f)
     val runs = breakRuns(trimmed, BreakIterator.getLineInstance())
     if (runs.size >= 2) {
         var acc = 0
