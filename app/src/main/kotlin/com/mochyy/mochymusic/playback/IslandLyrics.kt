@@ -11,7 +11,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
@@ -52,7 +51,7 @@ import java.text.BreakIterator
 import kotlin.math.abs
 
 // the line being sung as an android 16 live update, a status bar chip on most phones; on hyperos 3+ it's a super island focus notification
-// with balanced text-only lyrics tinted from the album cover, while keeping the rounded cover art on tap-to-expand
+// with default white lyrics balanced and centered on both sides of the camera cutout, while keeping rounded cover art on tap-to-expand
 @RequiresApi(36)
 class IslandLyrics(
     private val context: Context,
@@ -69,9 +68,8 @@ class IslandLyrics(
     private var job: Job? = null
     private var shown: Shown? = null
     private var channelMade = false
-    // the playing song's cover and extracted bright accent color for hyperos's super island
+    // the playing song's rounded cover for hyperos's expanded card; null until it loads, and the app icon stands in meanwhile
     private var art: Icon? = null
-    private var artColor: String? = null
     private var lastPostAt = 0L
     @Volatile
     private var leadMs = DefaultHyperLeadMs.toLong()
@@ -126,13 +124,10 @@ class IslandLyrics(
     private suspend fun sing(song: MediaMetadata) {
         // the island swaps to the new song's title at once instead of leaving the old line up while these lyrics load
         art = null
-        artColor = null
         if (shown != null) post(song, null)
         if (hyperIsland) {
-            val loaded = loadArt(song)
-            art = loaded?.first
-            artColor = loaded?.second
-            // the cover & accent color land after the title went up, so redraw the island right away
+            art = loadArt(song)
+            // the cover lands after the title went up, so the island is redrawn with it now instead of at the next line
             shown?.takeIf { it.mediaId == song.id }?.let { post(song, it.line, force = true) }
         }
         val lyrics = source.load(song)?.takeIf { it.synced }
@@ -257,39 +252,27 @@ class IslandLyrics(
             .setContentIntent(openApp)
             .build()
 
-    // round the cover bitmap for smooth corners on the expanded card, and extract a readable dominant accent color for island lyrics
-    private suspend fun loadArt(song: MediaMetadata): Pair<Icon, String?>? {
+    // round the cover bitmap itself so hyperos's expanded chatInfo card renders smooth rounded corners instead of sharp 90-degree edges
+    private suspend fun loadArt(song: MediaMetadata): Icon? {
         val url = song.thumbnailUrl ?: return null
         val request = ImageRequest.Builder(context).data(url.resize(ArtPx, ArtPx)).allowHardware(false).build()
         return runCatching {
             val bitmap = context.imageLoader.execute(request).image?.toBitmap() ?: return@runCatching null
-            val rounded = Icon.createWithBitmap(roundCoverBitmap(bitmap, ArtPx, ArtCornerFraction))
-            val accent = extractIslandAccentHex(bitmap)
-            rounded to accent
+            Icon.createWithBitmap(roundCoverBitmap(bitmap, ArtPx, ArtCornerFraction))
         }.getOrNull()
     }
 
-    // xiaomi's super island template: omit cover art from bigIslandArea.imageTextInfoLeft so lyrics get maximum room across both sides
-    // of the camera cutout, nudge short halves inward toward the center of each wing, and tint text with the cover's dominant accent
+    // xiaomi's super island template: default island colors/border, no cover inside bigIslandArea so both wings center balanced lyrics,
+    // and rounded cover art preserved in chatInfo (tap-to-expand) and smallIslandArea
     private fun focusExtras(line: String, songText: String): Bundle {
         val pic = JSONObject().put("type", 1).put("pic", PicArt)
         val (rawLeft, rawRight) = splitIslandLine(line)
         val (leftText, rightText) = padIslandHalves(rawLeft, rawRight)
-        val accentHex = artColor
-
-        fun makeTextInfo(text: String): JSONObject = JSONObject()
-            .put("title", text)
-            .apply {
-                if (accentHex != null) {
-                    put("showHighlightColor", true)
-                    put("useHighLight", true)
-                }
-            }
 
         val leftArea = if (leftText.isNotEmpty()) {
             JSONObject()
                 .put("type", 1)
-                .put("textInfo", makeTextInfo(leftText))
+                .put("textInfo", JSONObject().put("title", leftText))
         } else {
             // single very short word: keep left area valid with cover icon fallback
             JSONObject()
@@ -299,11 +282,10 @@ class IslandLyrics(
 
         val rightArea = JSONObject()
             .put("type", 2)
-            .put("textInfo", makeTextInfo(rightText))
+            .put("textInfo", JSONObject().put("title", rightText))
 
         val island = JSONObject()
             .put("islandProperty", 1)
-            .apply { if (accentHex != null) put("highlightColor", accentHex) }
             .put("bigIslandArea", JSONObject()
                 .put("imageTextInfoLeft", leftArea)
                 .put("imageTextInfoRight", rightArea))
@@ -395,56 +377,13 @@ private fun roundCoverBitmap(src: Bitmap, sizePx: Int, cornerFraction: Float): B
     return out
 }
 
-// extracts a bright, readable dominant accent color (#RRGGBB) from the album cover for dark Super Island text; returns null for monochrome covers
-private fun extractIslandAccentHex(src: Bitmap): String? {
-    val sample = Bitmap.createScaledBitmap(src, 24, 24, true)
-    val hsv = FloatArray(3)
-    var bestWeight = 0f
-    var sumR = 0f
-    var sumG = 0f
-    var sumB = 0f
-    var totalWeight = 0f
-
-    for (y in 0 until sample.height) {
-        for (x in 0 until sample.width) {
-            val px = sample.getPixel(x, y)
-            if (Color.alpha(px) < 128) continue
-            Color.colorToHSV(px, hsv)
-            val sat = hsv[1]
-            val bri = hsv[2]
-            // skip near-black, near-white, and dull gray pixels
-            if (sat < 0.18f || bri < 0.18f) continue
-            val weight = sat * sat * (0.4f + 0.6f * bri)
-            sumR += Color.red(px) * weight
-            sumG += Color.green(px) * weight
-            sumB += Color.blue(px) * weight
-            totalWeight += weight
-            if (weight > bestWeight) bestWeight = weight
-        }
-    }
-    if (sample !== src) sample.recycle()
-    if (totalWeight <= 0.01f) return null
-
-    val avgColor = Color.rgb(
-        (sumR / totalWeight).toInt().coerceIn(0, 255),
-        (sumG / totalWeight).toInt().coerceIn(0, 255),
-        (sumB / totalWeight).toInt().coerceIn(0, 255),
-    )
-    Color.colorToHSV(avgColor, hsv)
-    // lift brightness and keep saturation tasteful so text is crisp and legible on the pure-black island
-    hsv[1] = hsv[1].coerceIn(0.32f, 0.72f)
-    hsv[2] = hsv[2].coerceAtLeast(0.92f)
-    val lifted = Color.HSVToColor(hsv)
-    return String.format("#%06X", lifted and 0xFFFFFF)
-}
-
-// nudges short left/right halves inward using en-spaces (\u2002, not stripped by Android trim) so short words sit centered in their wing
+// centers both left and right lyric halves inside each wing of the island using en-spaces (\u2002)
 private fun padIslandHalves(left: String, right: String): Pair<String, String> {
     if (left.isEmpty() || right.isEmpty()) return left to right
-    val targetWidth = 10
+    val targetWidth = 11
     val enSpace = '\u2002'
-    val padLeft = ((targetWidth - displayWidth(left)) / 2).coerceIn(0, 4)
-    val padRight = ((targetWidth - displayWidth(right)) / 2).coerceIn(0, 4)
+    val padLeft = ((targetWidth - displayWidth(left)) / 2).coerceIn(0, 5)
+    val padRight = ((targetWidth - displayWidth(right)) / 2).coerceIn(0, 5)
     val paddedLeft = if (padLeft > 0) enSpace.toString().repeat(padLeft) + left else left
     val paddedRight = if (padRight > 0) right + enSpace.toString().repeat(padRight) else right
     return paddedLeft to paddedRight
@@ -471,8 +410,7 @@ private fun normalizeCjkSpaces(text: String): String {
     return out.toString()
 }
 
-// splits a lyric line into balanced (left, right) halves for HyperOS bigIslandArea, optimizing BOTH character width and word count
-// so 4-word lines split 2-2 and CJK lyrics split evenly around the camera cutout with matching font sizes
+// splits a lyric line into balanced (left, right) halves for HyperOS bigIslandArea, prioritizing equal word counts and equal widths
 internal fun splitIslandLine(line: String): Pair<String, String> {
     val trimmed = normalizeCjkSpaces(line.trim())
     if (trimmed.isEmpty()) return "" to ""
@@ -480,7 +418,7 @@ internal fun splitIslandLine(line: String): Pair<String, String> {
     // very short single-word lines stay clean on the right
     if (total <= 6 && !trimmed.contains(' ')) return "" to trimmed
 
-    // 1. Prefer splitting cleanly between words, balancing both visual width and word count
+    // 1. Prefer splitting cleanly between words, balancing word count and visual width evenly
     val words = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (words.size >= 2) {
         var bestSplit = words.size / 2
@@ -490,7 +428,7 @@ internal fun splitIslandLine(line: String): Pair<String, String> {
             val right = words.subList(k, words.size).joinToString(" ")
             val widthDiff = abs(displayWidth(left) - displayWidth(right)).toFloat()
             val wordDiff = abs(k - (words.size - k)).toFloat()
-            val score = widthDiff + wordDiff * 2.5f
+            val score = widthDiff + wordDiff * 3.0f
             if (score < bestScore) {
                 bestScore = score
                 bestSplit = k
