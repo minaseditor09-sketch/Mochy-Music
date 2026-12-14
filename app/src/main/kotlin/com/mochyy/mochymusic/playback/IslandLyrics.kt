@@ -1,12 +1,4 @@
-// IslandLyrics.kt
-
 package com.mochyy.mochymusic.playback
-
-import android.app.Notification
-// IslandLyrics.kt
-
-package com.mochyy.mochymusic.playback
-
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
