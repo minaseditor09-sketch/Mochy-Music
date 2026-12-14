@@ -51,7 +51,7 @@ import java.text.BreakIterator
 import kotlin.math.abs
 
 // the line being sung as an android 16 live update, a status bar chip on most phones; on hyperos 3+ it's a super island focus notification
-// with default white lyrics balanced and centered on both sides of the camera cutout, while keeping rounded cover art on tap-to-expand
+// keeping the rounded cover art inside the island and splitting lyrics across both wings so both sides match in visual width
 @RequiresApi(36)
 class IslandLyrics(
     private val context: Context,
@@ -68,7 +68,7 @@ class IslandLyrics(
     private var job: Job? = null
     private var shown: Shown? = null
     private var channelMade = false
-    // the playing song's rounded cover for hyperos's expanded card; null until it loads, and the app icon stands in meanwhile
+    // the playing song's rounded cover for hyperos's island and expanded card; null until it loads, and the app icon stands in meanwhile
     private var art: Icon? = null
     private var lastPostAt = 0L
     @Volatile
@@ -172,7 +172,6 @@ class IslandLyrics(
         val lineEnd = LyricsUtils.lineEndMs(lyrics.lines, index)
         // a fast line can't fit a piece per HyperMinGapMs, and the island won't redraw quicker; rather than skipping pieces it gets fewer, wider ones
         val fits = ((lineEnd - entry.time) / HyperMinGapMs).toInt().coerceAtLeast(1)
-        // without cover art inside the lyrics pill, both sides of the island hold text with extra horizontal room
         val width = maxOf(HyperPieceChars, (displayWidth(line) + fits - 1) / fits).coerceAtMost(HyperPieceMaxChars)
         val pieces = islandPieces(line, width)
         if (pieces.size == 1) return line
@@ -252,7 +251,7 @@ class IslandLyrics(
             .setContentIntent(openApp)
             .build()
 
-    // round the cover bitmap itself so hyperos's expanded chatInfo card renders smooth rounded corners instead of sharp 90-degree edges
+    // round the cover bitmap itself so hyperos's island and expanded chatInfo card render smooth rounded corners
     private suspend fun loadArt(song: MediaMetadata): Icon? {
         val url = song.thumbnailUrl ?: return null
         val request = ImageRequest.Builder(context).data(url.resize(ArtPx, ArtPx)).allowHardware(false).build()
@@ -262,23 +261,18 @@ class IslandLyrics(
         }.getOrNull()
     }
 
-    // xiaomi's super island template: default island colors/border, no cover inside bigIslandArea so both wings center balanced lyrics,
-    // and rounded cover art preserved in chatInfo (tap-to-expand) and smallIslandArea
+    // xiaomi's super island template: default white text and default border, cover art kept inside the left wing,
+    // and lyrics split across both wings so (cover + left text) and (right text) match in visual width
     private fun focusExtras(line: String, songText: String): Bundle {
         val pic = JSONObject().put("type", 1).put("pic", PicArt)
-        val (rawLeft, rawRight) = splitIslandLine(line)
-        val (leftText, rightText) = padIslandHalves(rawLeft, rawRight)
+        val (leftText, rightText) = splitIslandLine(line)
 
-        val leftArea = if (leftText.isNotEmpty()) {
-            JSONObject()
-                .put("type", 1)
-                .put("textInfo", JSONObject().put("title", leftText))
-        } else {
-            // single very short word: keep left area valid with cover icon fallback
-            JSONObject()
-                .put("type", 1)
-                .put("picInfo", pic)
-        }
+        val leftArea = JSONObject()
+            .put("type", 1)
+            .put("picInfo", pic)
+            .apply {
+                if (leftText.isNotEmpty()) put("textInfo", JSONObject().put("title", leftText))
+            }
 
         val rightArea = JSONObject()
             .put("type", 2)
@@ -342,9 +336,9 @@ class IslandLyrics(
         const val ChannelId = "island_lyrics"
         const val HyperChannelId = "island_lyrics_hyperos"
         const val HyperMinGapMs = 600L
-        // widths in latin letters, a cjk character counts two; wider now that both sides of the island are text-only
-        const val HyperPieceChars = 22
-        const val HyperPieceMaxChars = 28
+        // widths in latin letters, a cjk character counts two; balanced for cover art on left + lyrics across both wings
+        const val HyperPieceChars = 20
+        const val HyperPieceMaxChars = 24
         const val DefaultHyperLeadMs = 700
         const val HyperPieceTickMs = 200L
         const val NotificationId = 890
@@ -356,7 +350,10 @@ class IslandLyrics(
     }
 }
 
-// center-crop to a square and draw with anti-aliased rounded corners so expanded HyperIsland cards match HyperOS icon geometry
+// visual width occupied by the cover icon + spacing in imageTextInfoLeft, in average latin-character units
+private const val ArtWidthUnits = 3.8f
+
+// center-crop to a square and draw with anti-aliased rounded corners so HyperIsland cover art matches HyperOS icon geometry
 private fun roundCoverBitmap(src: Bitmap, sizePx: Int, cornerFraction: Float): Bitmap {
     val target = sizePx.coerceAtLeast(1)
     val out = Bitmap.createBitmap(target, target, Bitmap.Config.ARGB_8888)
@@ -375,18 +372,6 @@ private fun roundCoverBitmap(src: Bitmap, sizePx: Int, cornerFraction: Float): B
     val radius = target * cornerFraction
     canvas.drawRoundRect(RectF(0f, 0f, target.toFloat(), target.toFloat()), radius, radius, paint)
     return out
-}
-
-// centers both left and right lyric halves inside each wing of the island using en-spaces (\u2002)
-private fun padIslandHalves(left: String, right: String): Pair<String, String> {
-    if (left.isEmpty() || right.isEmpty()) return left to right
-    val targetWidth = 11
-    val enSpace = '\u2002'
-    val padLeft = ((targetWidth - displayWidth(left)) / 2).coerceIn(0, 5)
-    val padRight = ((targetWidth - displayWidth(right)) / 2).coerceIn(0, 5)
-    val paddedLeft = if (padLeft > 0) enSpace.toString().repeat(padLeft) + left else left
-    val paddedRight = if (padRight > 0) right + enSpace.toString().repeat(padRight) else right
-    return paddedLeft to paddedRight
 }
 
 // removes artificial spaces between CJK characters (common in word-timed Japanese/Chinese lyrics) so both sides split symmetrically
@@ -410,50 +395,72 @@ private fun normalizeCjkSpaces(text: String): String {
     return out.toString()
 }
 
-// splits a lyric line into balanced (left, right) halves for HyperOS bigIslandArea, prioritizing equal word counts and equal widths
+// proportional visual width estimate for HyperOS's MiSans font so left (cover + text) and right (text) wings match in physical size
+private fun visualWidth(text: CharSequence): Float {
+    var width = 0f
+    var i = 0
+    while (i < text.length) {
+        val point = Character.codePointAt(text, i)
+        width += when {
+            Character.getType(point) == Character.NON_SPACING_MARK.toInt() || Character.getType(point) == Character.ENCLOSING_MARK.toInt() -> 0f
+            isWide(point) -> 1.9f
+            point == ' '.code -> 0.55f
+            point in intArrayOf('i'.code, 'l'.code, 'I'.code, 'j'.code, 't'.code, 'f'.code, 'r'.code, '1'.code, '.'.code, ','.code, '\''.code, '!'.code, ':'.code, ';'.code, '|'.code) -> 0.55f
+            point in intArrayOf('m'.code, 'w'.code, 'M'.code, 'W'.code) -> 1.35f
+            Character.isUpperCase(point) -> 1.15f
+            else -> 1.0f
+        }
+        i += Character.charCount(point)
+    }
+    return width
+}
+
+// splits a lyric line into (left, right) halves for HyperOS bigIslandArea so (ArtWidthUnits + visualWidth(left)) matches visualWidth(right)
 internal fun splitIslandLine(line: String): Pair<String, String> {
     val trimmed = normalizeCjkSpaces(line.trim())
     if (trimmed.isEmpty()) return "" to ""
-    val total = displayWidth(trimmed)
-    // very short single-word lines stay clean on the right
-    if (total <= 6 && !trimmed.contains(' ')) return "" to trimmed
+    val totalVisual = visualWidth(trimmed)
 
-    // 1. Prefer splitting cleanly between words, balancing word count and visual width evenly
+    // 1. Prefer splitting cleanly between words to equalize total visual width of both wings (accounting for cover art on the left)
     val words = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (words.size >= 2) {
-        var bestSplit = words.size / 2
-        var bestScore = Float.MAX_VALUE
+        var bestSplit = 0
+        var bestDiff = abs(ArtWidthUnits - totalVisual)
         for (k in 1 until words.size) {
             val left = words.subList(0, k).joinToString(" ")
             val right = words.subList(k, words.size).joinToString(" ")
-            val widthDiff = abs(displayWidth(left) - displayWidth(right)).toFloat()
-            val wordDiff = abs(k - (words.size - k)).toFloat()
-            val score = widthDiff + wordDiff * 3.0f
-            if (score < bestScore) {
-                bestScore = score
+            val leftWing = ArtWidthUnits + visualWidth(left)
+            val rightWing = visualWidth(right)
+            val diff = abs(leftWing - rightWing)
+            if (diff < bestDiff) {
+                bestDiff = diff
                 bestSplit = k
             }
         }
+        if (bestSplit == 0) return "" to trimmed
         val left = words.subList(0, bestSplit).joinToString(" ")
         val right = words.subList(bestSplit, words.size).joinToString(" ")
         return left to right
     }
 
-    // 2. CJK / spaceless text: split at a valid line-break boundary as close to 50/50 width as possible
-    val targetLeft = (total * 0.50f).coerceAtLeast(1f)
+    // 2. Single-word or CJK/spaceless text: keep short text on the right to balance the cover on the left
+    if (totalVisual <= ArtWidthUnits * 1.4f) return "" to trimmed
     val runs = breakRuns(trimmed, BreakIterator.getLineInstance())
     if (runs.size >= 2) {
-        var acc = 0
-        var bestSplit = 1
-        var bestDiff = Float.MAX_VALUE
+        var acc = 0f
+        var bestSplit = 0
+        var bestDiff = abs(ArtWidthUnits - totalVisual)
         for (i in 0 until runs.size - 1) {
-            acc += displayWidth(runs[i])
-            val diff = abs(acc - targetLeft)
+            acc += visualWidth(runs[i])
+            val leftWing = ArtWidthUnits + acc
+            val rightWing = totalVisual - acc
+            val diff = abs(leftWing - rightWing)
             if (diff < bestDiff) {
                 bestDiff = diff
                 bestSplit = i + 1
             }
         }
+        if (bestSplit == 0) return "" to trimmed
         val left = runs.subList(0, bestSplit).joinToString("").trim()
         val right = runs.subList(bestSplit, runs.size).joinToString("").trim()
         if (left.isNotEmpty() && right.isNotEmpty()) return left to right
