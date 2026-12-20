@@ -75,6 +75,7 @@ fun HistoryScreen(
     val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
     val queueTitle by playerConnection.queueTitle.collectAsState()
 
+
     val title = stringResource(R.string.history)
     var query by remember { mutableStateOf(TextFieldValue()) }
     val lazyListState = rememberLazyListState()
@@ -106,6 +107,7 @@ fun HistoryScreen(
                 title = title,
                 items = items.map { it.toMediaItem() },
                 startIndex = song?.let { items.indexOf(it).coerceAtLeast(0) } ?: 0,
+                position = 0L,
             )
         )
     }
