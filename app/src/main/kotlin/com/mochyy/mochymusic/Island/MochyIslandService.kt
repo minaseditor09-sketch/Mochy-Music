@@ -11,6 +11,7 @@ import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -33,6 +34,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.media3.common.MediaMetadata as ExoMediaMetadata
 import androidx.media3.common.Player
 import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
@@ -51,6 +53,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -81,11 +84,13 @@ class MochyIslandService :
     private var artworkJob: Job? = null
     private var autoCollapseJob: Job? = null
     private var rebindJob: Job? = null
+    private var fgDebounceJob: Job? = null
 
     private var isMochyForeground = false
     private var isScreenInteractive = true
+    private var lastMeta: MediaMetadata? = null
 
-    private val artworkCache = LruCache<String, Bitmap>(12)
+    private val artworkCache = LruCache<String, Bitmap>(16)
     private var uiState by mutableStateOf(MochyIslandUiState())
 
     private val playerListener = object : Player.Listener {
@@ -97,6 +102,13 @@ class MochyIslandService :
         override fun onPlaybackStateChanged(playbackState: Int) {
             syncPlayerClock()
             updateVisibilityAndWindow()
+        }
+
+        override fun onMediaMetadataChanged(mediaMetadata: ExoMediaMetadata) {
+            // ExoPlayer often populates artworkData/artworkUri shortly after track transition
+            if (uiState.artwork == null) {
+                refreshArtwork(lastMeta, mediaMetadata)
+            }
         }
 
         override fun onPositionDiscontinuity(
@@ -171,14 +183,39 @@ class MochyIslandService :
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val pkg = event.packageName?.toString() ?: return
-            // Ignore system overlays / input methods so switching keyboard doesn't flicker the island
-            if (pkg == "com.android.systemui" || pkg.contains("inputmethod") || pkg.contains("labankey")) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString() ?: return
+        val cls = event.className?.toString().orEmpty()
+
+        // Ignore system UI, HyperOS overlays, keyboards, dialogs, and our OWN overlay ComposeView
+        if (pkg == "com.android.systemui" ||
+            pkg == "com.miui.systemAdSolution" ||
+            pkg.contains("inputmethod") ||
+            pkg.contains("labankey") ||
+            pkg.contains("keyboard")
+        ) {
+            return
+        }
+
+        // Critical fix for flicker: our overlay window also has packageName == Mochy's packageName,
+        // so ONLY treat Mochy as foreground when an actual Activity window opens!
+        if (pkg == packageName) {
+            if (!cls.contains("Activity", ignoreCase = true)) {
                 return
             }
-            val nowInMochy = (pkg == packageName)
-            if (nowInMochy != isMochyForeground) {
+        } else {
+            // Ignore transient non-activity system popups/toasts from other apps
+            if (cls.endsWith("Toast") || cls.contains("PopupWindow")) {
+                return
+            }
+        }
+
+        val nowInMochy = (pkg == packageName)
+        if (nowInMochy != isMochyForeground) {
+            fgDebounceJob?.cancel()
+            fgDebounceJob = serviceScope.launch {
+                // Short debounce prevents rapid flicker during app-switching animations
+                delay(180L)
                 isMochyForeground = nowInMochy
                 if (nowInMochy && uiState.expanded) {
                     uiState = uiState.copy(expanded = false)
@@ -195,6 +232,7 @@ class MochyIslandService :
     override fun onDestroy() {
         autoCollapseJob?.cancel()
         rebindJob?.cancel()
+        fgDebounceJob?.cancel()
         detachFromMusicService()
         try {
             unregisterReceiver(screenReceiver)
@@ -243,7 +281,6 @@ class MochyIslandService :
         if (isBound && musicService != null) return
         try {
             val intent = Intent(this, MusicService::class.java)
-            // Flags = 0 binds only when MusicService is active without forcing it to stay alive
             bindService(intent, musicConnection, 0)
         } catch (_: Throwable) {
         }
@@ -270,6 +307,7 @@ class MochyIslandService :
         }
         musicService = null
         isBound = false
+        lastMeta = null
         uiState = uiState.copy(visible = false, expanded = false, isPlaying = false)
         updateVisibilityAndWindow()
     }
@@ -277,9 +315,10 @@ class MochyIslandService :
     private fun onMetadataChanged(ms: MusicService, meta: MediaMetadata?) {
         songDetailsJob?.cancel()
         artworkJob?.cancel()
+        lastMeta = meta
 
         if (meta == null) {
-            uiState = uiState.copy(visible = false, expanded = false, songId = "", title = "")
+            uiState = uiState.copy(visible = false, expanded = false, songId = "", title = "", artwork = null)
             updateVisibilityAndWindow()
             return
         }
@@ -290,19 +329,23 @@ class MochyIslandService :
             if (pDur > 0L) pDur else meta.duration * 1000L
         }.getOrDefault(meta.duration * 1000L)
 
+        val artKey = meta.thumbnailUrl ?: meta.localUri ?: meta.id
+        val cached = artworkCache.get(artKey)
+
         uiState = uiState.copy(
             songId = meta.id,
             title = meta.title,
             artist = artistText,
             isLiked = meta.liked,
             durationMs = durationMs,
+            artwork = cached,
+            accentColor = if (cached != null) extractIslandAccentColor(cached) else uiState.accentColor,
             lyrics = emptyList(),
             lyricsOffsetMs = 0L,
         )
         syncPlayerClock()
         updateVisibilityAndWindow()
 
-        // Observe live liked state & synced lyrics directly from Mochy's Room database
         songDetailsJob = serviceScope.launch {
             launch {
                 ms.database.song(meta.id).collectLatest { song ->
@@ -311,6 +354,10 @@ class MochyIslandService :
                             isLiked = song.song.liked,
                             lyricsOffsetMs = song.song.lyricsOffset.toLong(),
                         )
+                        // Fallback thumbnail from SongEntity if MediaMetadata lacked it
+                        if (uiState.artwork == null && !song.thumbnailUrl.isNullOrBlank()) {
+                            refreshArtwork(meta.copy(thumbnailUrl = song.thumbnailUrl), runCatching { ms.player.mediaMetadata }.getOrNull())
+                        }
                     }
                 }
             }
@@ -330,24 +377,29 @@ class MochyIslandService :
             }
         }
 
-        // Load album artwork into memory cache & extract pastel accent color
-        val artKey = meta.thumbnailUrl ?: meta.localUri ?: meta.id
-        val cached = artworkCache.get(artKey)
-        if (cached != null) {
-            uiState = uiState.copy(
-                artwork = cached,
-                accentColor = extractIslandAccentColor(cached),
-            )
-        } else {
-            artworkJob = serviceScope.launch(Dispatchers.IO) {
-                val bmp = loadArtworkBitmap(meta.thumbnailUrl, meta.localUri)
-                if (bmp != null) {
-                    artworkCache.put(artKey, bmp)
-                    val accent = extractIslandAccentColor(bmp)
-                    withContext(Dispatchers.Main) {
-                        if (uiState.songId == meta.id) {
-                            uiState = uiState.copy(artwork = bmp, accentColor = accent)
-                        }
+        if (cached == null) {
+            refreshArtwork(meta, runCatching { ms.player.mediaMetadata }.getOrNull())
+        }
+    }
+
+    private fun refreshArtwork(meta: MediaMetadata?, exoMeta: ExoMediaMetadata?) {
+        val songId = meta?.id ?: uiState.songId
+        if (songId.isBlank()) return
+        val artKey = meta?.thumbnailUrl ?: exoMeta?.artworkUri?.toString() ?: meta?.localUri ?: songId
+        artworkCache.get(artKey)?.let { cached ->
+            uiState = uiState.copy(artwork = cached, accentColor = extractIslandAccentColor(cached))
+            return
+        }
+
+        artworkJob?.cancel()
+        artworkJob = serviceScope.launch(Dispatchers.IO) {
+            val bmp = loadArtworkMultiSource(meta, exoMeta)
+            if (bmp != null) {
+                artworkCache.put(artKey, bmp)
+                val accent = extractIslandAccentColor(bmp)
+                withContext(Dispatchers.Main) {
+                    if (uiState.songId == songId) {
+                        uiState = uiState.copy(artwork = bmp, accentColor = accent)
                     }
                 }
             }
@@ -509,17 +561,43 @@ class MochyIslandService :
 
         val targetW: Int
         val targetH: Int
+        val wantBlur: Boolean
         if (uiState.expanded) {
             targetW = WindowManager.LayoutParams.MATCH_PARENT
             targetH = WindowManager.LayoutParams.MATCH_PARENT
+            wantBlur = true
         } else {
             targetW = dpToPx(280)
             targetH = dpToPx(if (uiState.showLyricPill && uiState.lyrics.isNotEmpty()) 96 else 54)
+            wantBlur = false
         }
 
+        var changed = false
         if (params.width != targetW || params.height != targetH) {
             params.width = targetW
             params.height = targetH
+            changed = true
+        }
+
+        // Enable real hardware frosted-glass blur behind the expanded card on Android 12+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val blurFlag = WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+            val targetBlurRadius = if (wantBlur) dpToPx(26) else 0
+            val hasBlurFlag = (params.flags and blurFlag) != 0
+            if (wantBlur && !hasBlurFlag) {
+                params.flags = params.flags or blurFlag
+                changed = true
+            } else if (!wantBlur && hasBlurFlag) {
+                params.flags = params.flags and blurFlag.inv()
+                changed = true
+            }
+            if (params.blurBehindRadius != targetBlurRadius) {
+                params.blurBehindRadius = targetBlurRadius
+                changed = true
+            }
+        }
+
+        if (changed) {
             try {
                 windowManager.updateViewLayout(view, params)
             } catch (_: Throwable) {
@@ -559,34 +637,90 @@ class MochyIslandService :
         }
     }
 
-    private fun loadArtworkBitmap(url: String?, localUri: String?): Bitmap? {
-        if (!localUri.isNullOrBlank()) {
-            runCatching {
-                contentResolver.openInputStream(Uri.parse(localUri))?.use { stream ->
-                    return BitmapFactory.decodeStream(stream)
-                }
+    private fun loadArtworkMultiSource(meta: MediaMetadata?, exoMeta: ExoMediaMetadata?): Bitmap? {
+        // 1. Embedded artwork bytes straight from ExoPlayer (instant for local/FLAC/cached tracks)
+        exoMeta?.artworkData?.let { bytes ->
+            if (bytes.isNotEmpty()) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { return it }
             }
         }
-        if (!url.isNullOrBlank()) {
-            runCatching {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                    instanceFollowRedirects = true
-                }
-                conn.inputStream.use { stream ->
-                    return BitmapFactory.decodeStream(stream)
-                }
-            }
+
+        // 2. ExoPlayer artworkUri (content://, file://, or http/https)
+        exoMeta?.artworkUri?.let { uri ->
+            decodeArtworkUri(uri)?.let { return it }
         }
+
+        // 3. Mochy MediaMetadata.thumbnailUrl
+        meta?.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { raw ->
+            decodeArtworkString(raw)?.let { return it }
+        }
+
+        // 4. Local audio file embedded cover via MediaMetadataRetriever
+        meta?.localUri?.takeIf { it.isNotBlank() }?.let { local ->
+            runCatching {
+                val mmr = MediaMetadataRetriever()
+                try {
+                    val uri = Uri.parse(local)
+                    if (uri.scheme == "content" || uri.scheme == "file") {
+                        mmr.setDataSource(this, uri)
+                    } else {
+                        mmr.setDataSource(local)
+                    }
+                    mmr.embeddedPicture?.let { pic ->
+                        BitmapFactory.decodeByteArray(pic, 0, pic.size)
+                    }
+                } finally {
+                    runCatching { mmr.release() }
+                }
+            }.getOrNull()?.let { return it }
+        }
+
         return null
+    }
+
+    private fun decodeArtworkString(raw: String): Bitmap? {
+        if (raw.startsWith("http://") || raw.startsWith("https://")) {
+            return downloadBitmap(raw)
+        }
+        val file = File(raw)
+        if (file.exists()) {
+            return runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+        }
+        return decodeArtworkUri(Uri.parse(raw))
+    }
+
+    private fun decodeArtworkUri(uri: Uri): Bitmap? {
+        return when (uri.scheme?.lowercase()) {
+            "http", "https" -> downloadBitmap(uri.toString())
+            "file" -> uri.path?.let { runCatching { BitmapFactory.decodeFile(it) }.getOrNull() }
+            "content" -> runCatching {
+                contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            }.getOrNull()
+            else -> null
+        }
+    }
+
+    private fun downloadBitmap(urlStr: String): Bitmap? {
+        return runCatching {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 6000
+                instanceFollowRedirects = true
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
+                )
+            }
+            conn.inputStream.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            }
+        }.getOrNull()
     }
 
     private fun computeCameraTopInsetDp(): Float {
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
         val statusBarPx = if (resId > 0) resources.getDimensionPixelSize(resId) else dpToPx(34)
-        // Center the 34dp capsule vertically inside the status bar / punch-hole cutout band
         val topPx = ((statusBarPx - dpToPx(34)) / 2f).coerceAtLeast(dpToPx(6).toFloat())
         return topPx / density
     }
