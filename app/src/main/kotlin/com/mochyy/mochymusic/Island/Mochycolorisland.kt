@@ -102,6 +102,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -139,36 +140,39 @@ data class MochyIslandActions(
     val onOpenApp: () -> Unit,
 )
 
-// ColorIsland-tuned spring curves for fluid 120Hz morphing
 private val IslandWidthSpring = spring<Float>(dampingRatio = 0.86f, stiffness = 420f)
 private val IslandHeightSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 460f)
 private val IslandBounceSpring = spring<Float>(dampingRatio = 0.42f, stiffness = 420f)
 private val ButtonJellySpring = spring<Float>(dampingRatio = 0.34f, stiffness = 380f)
 
+private val SpeakerTagRegex = Regex("^(?:v\\d+|bg|f|m)\\s*:\\s*", RegexOption.IGNORE_CASE)
+
 /**
- * Pre-baked 128x48 Gaussian flame texture (ColorIsland Glow.kt technique).
- * Computed once in memory so the 120Hz progress glow runs with zero real-time blur shader cost.
+ * Ultra-soft 160x64 pre-baked Gaussian plasma aura.
+ * Feathers cleanly to exact 0.00 alpha before ALL 4 edges so there is NEVER a hard vertical cut or seam.
  */
 private val FlameShapeBitmap: ImageBitmap by lazy {
-    val w = 128
-    val h = 48
+    val w = 160
+    val h = 64
     val pixels = IntArray(w * h)
     val cy = (h - 1) * 0.5f
     for (y in 0 until h) {
         val ny = (y - cy) / cy // -1..1
+        // Smooth vertical edge guard so top/bottom borders are strictly 0
+        val yEdge = (1f - ny * ny).coerceIn(0f, 1f).pow(1.6f)
         for (x in 0 until w) {
             val nx = x.toFloat() / (w - 1) // 0 (tail) .. 1 (head)
-            // Tapered horizontal envelope peaking around 0.62..0.82 then tapering smoothly into head
-            val headFade = if (nx > 0.78f) {
-                val t = (nx - 0.78f) / 0.22f
-                1f - t * t * 0.55f
-            } else {
-                val t = nx / 0.78f
+            // Asymmetric horizontal bell peaking smoothly at nx = 0.62 and feathering to 0.0 at nx = 0 and nx = 1
+            val hEnv = if (nx <= 0.62f) {
+                val t = nx / 0.62f
                 t * t * (3f - 2f * t)
+            } else {
+                val t = ((1f - nx) / 0.38f).coerceIn(0f, 1f)
+                t * t * t * (t * (t * 6f - 15f) + 10f) // C2-continuous quintic falloff to 0
             }
-            val verticalSigma = 0.16f + 0.34f * sin(nx * PI.toFloat()).coerceAtLeast(0f)
-            val verticalGauss = exp(-(ny * ny) / (2f * verticalSigma * verticalSigma))
-            val alpha = (headFade * verticalGauss).coerceIn(0f, 1f)
+            val verticalSigma = 0.14f + 0.32f * sin(nx * PI.toFloat()).coerceAtLeast(0f)
+            val vGauss = exp(-(ny * ny) / (2f * verticalSigma * verticalSigma))
+            val alpha = (hEnv * vGauss * yEdge).coerceIn(0f, 1f)
             val aInt = (alpha * 255f).roundToInt().coerceIn(0, 255)
             pixels[y * w + x] = (aInt shl 24) or 0x00FFFFFF
         }
@@ -187,7 +191,6 @@ fun MochyColorIslandRoot(
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    // Smooth 120Hz interpolated playback clock (zero polling when paused)
     var nowPosMs by remember(state.songId) { mutableLongStateOf(state.basePositionMs) }
     LaunchedEffect(
         state.songId,
@@ -213,19 +216,17 @@ fun MochyColorIslandRoot(
         }
     }
 
-    // Active lyric line & karaoke progress from Mochy's synced lyrics
     val activeLyric = remember(state.lyrics, nowPosMs, state.lyricsOffsetMs) {
         resolveActiveLyric(state.lyrics, nowPosMs + state.lyricsOffsetMs)
     }
 
-    // Morph geometry (ColorIsland Blob physics)
     val morphWidth by animateFloatAsState(
         targetValue = if (state.expanded) 356f else 192f,
         animationSpec = IslandWidthSpring,
         label = "islandWidth",
     )
     val morphHeight by animateFloatAsState(
-        targetValue = if (state.expanded) 186f else 34f,
+        targetValue = if (state.expanded) 190f else 34f,
         animationSpec = IslandHeightSpring,
         label = "islandHeight",
     )
@@ -236,20 +237,19 @@ fun MochyColorIslandRoot(
     )
     val glassClear by animateFloatAsState(
         targetValue = if (state.expanded) 1f else 0f,
-        animationSpec = tween(durationMillis = 230, delayMillis = if (state.expanded) 60 else 0),
+        animationSpec = tween(durationMillis = 230, delayMillis = if (state.expanded) 50 else 0),
         label = "glassClear",
     )
     val bounceScale = remember { Animatable(1f) }
 
-    // Blur-morph crossfade radius (peaks mid-transition just like ColorOS Flux)
     val cardAlpha by animateFloatAsState(
         targetValue = if (state.expanded) 1f else 0f,
-        animationSpec = tween(durationMillis = 210, delayMillis = if (state.expanded) 70 else 0),
+        animationSpec = tween(durationMillis = 210, delayMillis = if (state.expanded) 65 else 0),
         label = "cardAlpha",
     )
     val capsuleAlpha by animateFloatAsState(
         targetValue = if (state.expanded) 0f else 1f,
-        animationSpec = tween(durationMillis = 160),
+        animationSpec = tween(durationMillis = 150),
         label = "capsuleAlpha",
     )
 
@@ -273,14 +273,15 @@ fun MochyColorIslandRoot(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.padding(top = topInsetDp.dp),
         ) {
-            // Main morphing Island Pill / Liquid-Glass Card
+            // Deep frosted glass surface paired with Android 12+ hardware window blur-behind
             val shape = RoundedCornerShape(morphRadius.dp)
-            val tintTop = Color(0xFF0C0D12).copy(alpha = 0.96f - 0.14f * glassClear)
-            val tintBottom = lerpColor(
-                Color(0xFF050608),
-                lerpColor(Color(0xFF141822), state.accentColor, 0.22f),
-                glassClear,
-            ).copy(alpha = 0.96f - 0.20f * glassClear)
+            val deepTint = lerpColor(Color(0xFF0E121B), state.accentColor, 0.16f)
+            val glassTop = lerpColor(Color(0xFF040507), Color(0xFF10131C), glassClear)
+                .copy(alpha = 0.98f - 0.10f * glassClear)
+            val glassMid = lerpColor(Color(0xFF040507), deepTint, glassClear)
+                .copy(alpha = 0.98f - 0.14f * glassClear)
+            val glassBottom = lerpColor(Color(0xFF040507), lerpColor(deepTint, Color(0xFF1A2230), 0.45f), glassClear)
+                .copy(alpha = 0.98f - 0.16f * glassClear)
 
             Box(
                 modifier = Modifier
@@ -291,13 +292,22 @@ fun MochyColorIslandRoot(
                         scaleY = bounceScale.value
                     }
                     .clip(shape)
-                    .background(Brush.verticalGradient(listOf(tintTop, tintBottom)))
+                    .background(Brush.verticalGradient(listOf(glassTop, glassMid, glassBottom)))
+                    .background(
+                        Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0f to Color.White.copy(alpha = 0.14f * glassClear),
+                                0.35f to Color.White.copy(alpha = 0.03f * glassClear),
+                                1f to Color.Transparent,
+                            )
+                        )
+                    )
                     .border(
-                        width = if (state.expanded) 0.9.dp else 0.5.dp,
+                        width = if (state.expanded) 1.dp else 0.5.dp,
                         brush = Brush.verticalGradient(
                             listOf(
-                                Color.White.copy(alpha = 0.08f + 0.22f * glassClear),
-                                Color.White.copy(alpha = 0.04f + 0.08f * glassClear),
+                                Color.White.copy(alpha = 0.08f + 0.28f * glassClear),
+                                Color.White.copy(alpha = 0.04f + 0.10f * glassClear),
                             )
                         ),
                         shape = shape,
@@ -356,7 +366,6 @@ fun MochyColorIslandRoot(
                         )
                     },
             ) {
-                // Collapsed Capsule Face (blur-out on expand)
                 if (capsuleAlpha > 0.02f) {
                     val blurRadius = (1f - capsuleAlpha) * 9f
                     CapsuleFace(
@@ -374,7 +383,6 @@ fun MochyColorIslandRoot(
                     )
                 }
 
-                // Expanded Liquid-Glass Card Face (blur-in on expand)
                 if (cardAlpha > 0.02f) {
                     val blurRadius = (1f - cardAlpha) * 12f
                     ExpandedCardFace(
@@ -395,7 +403,7 @@ fun MochyColorIslandRoot(
                 }
             }
 
-            // Floating Karaoke Lyric Pill directly below collapsed capsule (ColorIsland LyricStrip)
+            // Floating Frosted-Glass Karaoke Lyric Pill below collapsed capsule
             val showStrip = !state.expanded && state.showLyricPill &&
                 (activeLyric.text.isNotBlank() || activeLyric.isInstrumentalPause)
             val stripAlpha by animateFloatAsState(
@@ -439,7 +447,6 @@ private fun CapsuleFace(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Circular album art thumbnail on the left of punch-hole camera
         Box(
             modifier = Modifier
                 .size(22.dp)
@@ -464,7 +471,6 @@ private fun CapsuleFace(
             }
         }
 
-        // Animated 5-bar waveform visualizer on the right of punch-hole camera
         MiniWaveformBars(
             isPlaying = isPlaying,
             color = lerpColor(Color.White, accentColor, 0.35f),
@@ -529,15 +535,34 @@ private fun FloatingLyricPill(
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(17.dp)
-    val pillBg = lerpColor(Color(0xFF1A1E28), accentColor, 0.16f).copy(alpha = 0.74f)
+    val glassTop = lerpColor(Color(0xFF141822), accentColor, 0.14f).copy(alpha = 0.88f)
+    val glassBottom = lerpColor(Color(0xFF0E1118), accentColor, 0.10f).copy(alpha = 0.92f)
 
     Box(
         modifier = modifier
             .height(34.dp)
-            .widthIn(min = 96.dp, max = 260.dp)
+            .widthIn(min = 96.dp, max = 268.dp)
             .clip(shape)
-            .background(pillBg)
-            .border(0.7.dp, Color.White.copy(alpha = 0.18f), shape)
+            .background(Brush.verticalGradient(listOf(glassTop, glassBottom)))
+            .background(
+                Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0f to Color.White.copy(alpha = 0.14f),
+                        0.45f to Color.Transparent,
+                        1f to Color.Transparent,
+                    )
+                )
+            )
+            .border(
+                width = 0.85.dp,
+                brush = Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = 0.30f),
+                        Color.White.copy(alpha = 0.10f),
+                    )
+                ),
+                shape = shape,
+            )
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -572,8 +597,8 @@ private fun FloatingLyricPill(
                                         colorStops = arrayOf(
                                             0f to Color.White,
                                             ((split - soft) / size.width).coerceIn(0f, 1f) to Color.White,
-                                            ((split + soft) / size.width).coerceIn(0f, 1f) to Color.White.copy(alpha = 0.52f),
-                                            1f to Color.White.copy(alpha = 0.52f),
+                                            ((split + soft) / size.width).coerceIn(0f, 1f) to Color.White.copy(alpha = 0.50f),
+                                            1f to Color.White.copy(alpha = 0.50f),
                                         )
                                     ),
                                     blendMode = BlendMode.DstIn,
@@ -638,10 +663,9 @@ private fun ExpandedCardFace(
     }
 
     Column(
-        modifier = modifier.padding(horizontal = 18.dp, vertical = 15.dp),
+        modifier = modifier.padding(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Top Row: Artwork + Title/Live Lyric + Mochy badge
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -703,7 +727,6 @@ private fun ExpandedCardFace(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // App badge top-right
                 Box(
                     modifier = Modifier
                         .size(24.dp)
@@ -720,7 +743,6 @@ private fun ExpandedCardFace(
                     )
                 }
 
-                // Toggle floating lyric pill
                 Icon(
                     imageVector = Icons.Rounded.Subtitles,
                     contentDescription = null,
@@ -735,14 +757,13 @@ private fun ExpandedCardFace(
             }
         }
 
-        // Middle Row: Time — Luminous Flame Glow Progress Bar — Duration
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = formatTimeMs(displayPosMs),
-                color = Color.White.copy(alpha = 0.72f),
+                color = Color.White.copy(alpha = 0.75f),
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
             )
@@ -763,20 +784,19 @@ private fun ExpandedCardFace(
                 },
                 modifier = Modifier
                     .weight(1f)
-                    .height(24.dp),
+                    .height(34.dp),
             )
 
             Spacer(modifier = Modifier.width(10.dp))
 
             Text(
                 text = formatTimeMs(state.durationMs),
-                color = Color.White.copy(alpha = 0.72f),
+                color = Color.White.copy(alpha = 0.75f),
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
             )
         }
 
-        // Bottom Row: 5 ColorIsland transport controls (Heart, Prev, Glass Play/Pause, Next, Output)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -813,7 +833,6 @@ private fun ExpandedCardFace(
                 )
             }
 
-            // Center Play/Pause inside frosted glass circle
             JellyIslandButton(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -823,7 +842,7 @@ private fun ExpandedCardFace(
                     .size(46.dp)
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.22f))
-                    .border(0.8.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                    .border(0.8.dp, Color.White.copy(alpha = 0.30f), CircleShape),
             ) {
                 Icon(
                     imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -960,7 +979,7 @@ private fun DrawScope.drawFlameBar(
 
     val warmTint = lerpColor(Color(0xFFFFC5CE), accentColor, 0.45f)
 
-    // Active track gradient (pastel pink-tinted into bright luminous white head)
+    // Active track gradient
     drawRoundRect(
         brush = Brush.horizontalGradient(
             colors = listOf(warmTint.copy(alpha = 0.92f), Color.White),
@@ -972,30 +991,29 @@ private fun DrawScope.drawFlameBar(
         cornerRadius = radius,
     )
 
-    // Pre-baked FlameShape halo trailing behind the playhead (ColorIsland Glow.kt)
+    // Silky feathered plasma aura (no hard clipRect, feathers to exact 0 alpha on all 4 edges)
     if (flameAlpha > 0.02f && fillW > trackHeightPx) {
-        val flameW = min(fillW * 1.15f, size.width * 0.52f).coerceAtLeast(trackHeightPx * 4f)
-        val flameH = trackHeightPx * 4.4f
-        val dstLeft = (fillW - flameW * 0.88f).roundToInt()
+        val flameW = min(fillW * 1.15f, size.width * 0.54f).coerceAtLeast(trackHeightPx * 4.5f)
+        val flameH = min(size.height, trackHeightPx * 5.6f)
+        val dstLeft = (fillW - flameW * 0.86f).roundToInt()
         val dstTop = (cy - flameH * 0.5f).roundToInt()
 
         drawImage(
             image = FlameShapeBitmap,
             dstOffset = IntOffset(dstLeft, dstTop),
             dstSize = IntSize(flameW.roundToInt().coerceAtLeast(1), flameH.roundToInt().coerceAtLeast(1)),
-            alpha = 0.78f * flameAlpha,
+            alpha = 0.68f * flameAlpha,
             colorFilter = ColorFilter.tint(warmTint),
             blendMode = BlendMode.Plus,
         )
 
-        // Bright white inner core near playhead
-        val coreW = (flameW * 0.48f).roundToInt().coerceAtLeast(1)
-        val coreH = (flameH * 0.55f).roundToInt().coerceAtLeast(1)
+        val coreW = (flameW * 0.54f).roundToInt().coerceAtLeast(1)
+        val coreH = (flameH * 0.52f).roundToInt().coerceAtLeast(1)
         drawImage(
             image = FlameShapeBitmap,
-            dstOffset = IntOffset((fillW - coreW * 0.85f).roundToInt(), (cy - coreH * 0.5f).roundToInt()),
+            dstOffset = IntOffset((fillW - coreW * 0.84f).roundToInt(), (cy - coreH * 0.5f).roundToInt()),
             dstSize = IntSize(coreW, coreH),
-            alpha = 0.65f * flameAlpha,
+            alpha = 0.55f * flameAlpha,
             colorFilter = ColorFilter.tint(Color.White),
             blendMode = BlendMode.Plus,
         )
@@ -1083,7 +1101,7 @@ private fun resolveActiveLyric(entries: List<LyricsEntry>, positionMs: Long): Ac
     }
     if (idx < 0) return ActiveLyricState()
     val current = entries[idx]
-    val cleanText = current.text.trim()
+    val cleanText = current.text.trim().replace(SpeakerTagRegex, "").trim()
     if (cleanText.isEmpty() || cleanText == "♪" || cleanText == "...") {
         return ActiveLyricState(isInstrumentalPause = true)
     }
@@ -1120,10 +1138,6 @@ private fun lerpColor(a: Color, b: Color, t: Float): Color {
     )
 }
 
-/**
- * Lightweight dominant warm/pastel accent extractor directly from album Bitmap
- * (zero extra Palette dependency needed).
- */
 fun extractIslandAccentColor(bitmap: Bitmap?): Color {
     if (bitmap == null || bitmap.width <= 0 || bitmap.height <= 0) return Color(0xFFFFB7C5)
     var rSum = 0L
@@ -1142,7 +1156,6 @@ fun extractIslandAccentColor(bitmap: Bitmap?): Color {
             val b = px and 0xFF
             val maxC = max(r, max(g, b))
             val minC = min(r, min(g, b))
-            // Prefer colorful, non-black pixels
             if (maxC > 55 && (maxC - minC) > 18) {
                 rSum += r
                 gSum += g
@@ -1157,6 +1170,5 @@ fun extractIslandAccentColor(bitmap: Bitmap?): Color {
     val r = ((rSum / count) / 255f).coerceIn(0f, 1f)
     val g = ((gSum / count) / 255f).coerceIn(0f, 1f)
     val b = ((bSum / count) / 255f).coerceIn(0f, 1f)
-    // Lift slightly toward pastel so it glows nicely on dark glass
     return lerpColor(Color(r, g, b, 1f), Color.White, 0.25f)
 }
