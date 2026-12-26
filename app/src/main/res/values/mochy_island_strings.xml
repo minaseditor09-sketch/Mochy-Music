@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mochy_island_service_label">Mochy Color Island</string>
+    <string name="mochy_island_service_desc">Hiển thị Đảo Nhạc và Lời bài hát nổi phong cách ColorOS khi phát nhạc bằng Mochy.</string>
+</resources>
