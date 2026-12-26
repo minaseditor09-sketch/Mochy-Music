@@ -5,22 +5,24 @@ package com.mochyy.mochymusic.ui.player
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.StartOffset
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.withInfiniteAnimationFrameNanos
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -52,8 +54,13 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorProducer
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -70,12 +77,13 @@ import com.mochyy.mochymusic.LocalPlayerConnection
 import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.constants.PlayerHorizontalPadding
 import com.mochyy.mochymusic.ui.component.SeekBarExpandSpring
-import com.mochyy.mochymusic.utils.makeTimeString
 import com.mochyy.mochymusic.ui.utils.rubberBand
-import kotlinx.coroutines.delay
+import com.mochyy.mochymusic.utils.makeTimeString
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.exp
@@ -233,6 +241,21 @@ fun PlayerProgressSlider(
         )
     }
 
+    // Smooth 120Hz phase clock for the luminous plasma/comet bulge sweeping along the played bar
+    val cometPhase = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(active, transportState.isPlaying) {
+        if (!active) return@LaunchedEffect
+        var lastNanos = 0L
+        while (isActive) {
+            withInfiniteAnimationFrameNanos { now ->
+                val dt = if (lastNanos == 0L) 0f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                lastNanos = now
+                val speed = if (transportState.isPlaying) 0.42f else 0.14f
+                cometPhase.floatValue = (cometPhase.floatValue + dt * speed) % 1f
+            }
+        }
+    }
+
     val trackInteractionSource = remember { MutableInteractionSource() }
     val draggedState = trackInteractionSource.collectIsDraggedAsState()
     val isTrackDragged by draggedState
@@ -260,17 +283,29 @@ fun PlayerProgressSlider(
             interactionSource = trackInteractionSource,
             thumb = { Spacer(modifier = Modifier.size(0.dp)) },
             track = {
-                com.mochyy.mochymusic.ui.component.SeekBarTrack(
-                    style = seekBarStyle,
-                    fractionProvider = { fill.fraction },
-                    activeColor = barActiveColor,
-                    inactiveColor = Color.White.copy(alpha = 0.24f),
-                    animateWave = transportState.isPlaying,
-                    active = held,
-                    loading = showBuffering,
-                    clockRunning = active,
-                    expandProvider = { expand.value },
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(28.dp)
+                        .cometProgressGlow(
+                            fractionProvider = { fill.fraction },
+                            phaseProvider = { cometPhase.floatValue },
+                            expandProvider = { expand.value },
+                            playing = transportState.isPlaying,
+                        ),
+                ) {
+                    com.mochyy.mochymusic.ui.component.SeekBarTrack(
+                        style = seekBarStyle,
+                        fractionProvider = { fill.fraction },
+                        activeColor = barActiveColor,
+                        inactiveColor = Color.White.copy(alpha = 0.24f),
+                        animateWave = transportState.isPlaying,
+                        active = held,
+                        loading = showBuffering,
+                        clockRunning = active,
+                        expandProvider = { expand.value },
+                    )
+                }
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -321,6 +356,93 @@ fun PlayerProgressSlider(
             modifier = (onEndTimePlaced?.let { Modifier.onGloballyPositioned(it) } ?: Modifier)
                 .then(endTimeModifier)
                 .timeLift(expand, pivotX = 1f) { maxOf(stretch.floatValue, 0f) },
+        )
+    }
+}
+
+/**
+ * Draws the luminous plasma/comet energy bulge and soft pastel bloom halo gliding smoothly
+ * along the played segment of the native SeekBarTrack. Zero per-frame Path allocation via reused Path.
+ */
+private fun Modifier.cometProgressGlow(
+    fractionProvider: () -> Float,
+    phaseProvider: () -> Float,
+    expandProvider: () -> Float,
+    playing: Boolean,
+): Modifier {
+    val lensPath = Path()
+    return drawWithContent {
+        drawContent()
+        val frac = fractionProvider().coerceIn(0f, 1f)
+        if (frac <= 0.015f || size.width <= 0f) return@drawWithContent
+
+        val playedW = size.width * frac
+        val cy = size.height * 0.5f
+        val phase = phaseProvider()
+        val expand = expandProvider()
+
+        // Smoothly sweep the luminous plasma bulge across the played portion toward the playhead tip
+        val waveX = (playedW * (0.18f + 0.68f * phase)).coerceIn(8.dp.toPx().coerceAtMost(playedW * 0.5f), playedW)
+        val haloRadius = (24.dp.toPx() + 8.dp.toPx() * expand).coerceAtMost(playedW.coerceAtLeast(18.dp.toPx()))
+        val boost = if (playing) 1f else 0.72f
+
+        // 1. Soft wide misty rose-white bloom halo radiating above and below the bar
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0xFFFFF4F7).copy(alpha = 0.62f * boost),
+                    Color(0xFFFFC8D8).copy(alpha = 0.30f * boost),
+                    Color.Transparent,
+                ),
+                center = Offset(waveX, cy),
+                radius = haloRadius,
+            ),
+            radius = haloRadius,
+            center = Offset(waveX, cy),
+            blendMode = BlendMode.Screen,
+        )
+
+        // 2. Tapered plasma bulge lens swelling smoothly at waveX and tapering into the playhead tip
+        val leftX = (waveX - haloRadius * 0.85f).coerceAtLeast(0f)
+        val rightX = (waveX + haloRadius * 0.95f).coerceAtMost(playedW)
+        val bulgeHalfH = 5.6.dp.toPx() + 2.4.dp.toPx() * expand
+        val edgeHalfH = 2.0.dp.toPx() + 1.0.dp.toPx() * expand
+        lensPath.reset()
+        lensPath.moveTo(leftX, cy - edgeHalfH)
+        lensPath.quadraticTo(waveX, cy - bulgeHalfH, rightX, cy - edgeHalfH)
+        lensPath.lineTo(rightX, cy + edgeHalfH)
+        lensPath.quadraticTo(waveX, cy + bulgeHalfH, leftX, cy + edgeHalfH)
+        lensPath.close()
+
+        drawPath(
+            path = lensPath,
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color(0xFFFFD6E0).copy(alpha = 0.15f * boost),
+                    Color.White.copy(alpha = 0.95f * boost),
+                    Color(0xFFFFE5EC).copy(alpha = 0.40f * boost),
+                ),
+                startX = leftX,
+                endX = rightX.coerceAtLeast(leftX + 1f),
+            ),
+            blendMode = BlendMode.Screen,
+        )
+
+        // 3. Soft glowing highlight right at the playhead tip
+        val tipRadius = 11.dp.toPx() + 5.dp.toPx() * expand
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.78f * boost),
+                    Color(0xFFFFD0DC).copy(alpha = 0.25f * boost),
+                    Color.Transparent,
+                ),
+                center = Offset(playedW, cy),
+                radius = tipRadius,
+            ),
+            radius = tipRadius,
+            center = Offset(playedW, cy),
+            blendMode = BlendMode.Screen,
         )
     }
 }
@@ -383,7 +505,7 @@ private fun Modifier.timeLift(expand: State<Float>, pivotX: Float, stretched: ()
 
 // a drag past either end pulls the bar this far at most, then it springs back with a bounce on letting go
 private val SeekStretchMax = 26.dp
-private val SeekStretchBack = spring<Float>(dampingRatio = 0.45f, stiffness = 420f)
+private val SeekStretchBack = spring<Float>(dampingRatio = 0.40f, stiffness = 380f)
 
 // the finger past an end stretches the bar out after it, a little thinner like a band pulled tight
 private fun Modifier.seekStretch(
