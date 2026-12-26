@@ -722,4 +722,4 @@ private fun StillSkip(shapes: TransportShapes, unit: Dp, backwards: Boolean) {
             .size(width = unit * shapes.pairWidth + 2.dp, height = unit * shapes.skipSize.height + 2.dp)
             .drawBehind { drawSkipGlyph(shapes, 1f, unit.toPx(), Color.White, backwards) },
     )
-}
+} 
